@@ -9,3 +9,6 @@ dist/
 .idea/
 uploads/
 backups/
+
+# Local TLS certificates (private keys) — never commit
+deploy/certs/
