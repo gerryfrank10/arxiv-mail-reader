@@ -8,6 +8,7 @@ import {
   apiGetCompanyPapers, apiGetHfCompanyPapers, type HfPaper,
 } from '../utils/researchApi';
 import type { Paper } from '../types';
+import PaperImagePreview from './PaperImagePreview';
 
 const PAGE = 20;
 
@@ -38,11 +39,28 @@ type Row =
   | { kind: 'library'; key: string; paper: Paper; at: number }
   | { kind: 'hf'; key: string; hf: HfPaper; at: number };
 
+// Hugging Face's own preview image for a paper; hides itself if the CDN fails.
+function HfThumbnail({ src, alt }: { src: string; alt: string }) {
+  const [failed, setFailed] = useState(false);
+  if (failed) return null;
+  return (
+    <div className="mt-2 overflow-hidden rounded-lg border border-[#e7e5df] bg-[#fafaf8]">
+      <img
+        src={src}
+        alt={alt}
+        loading="lazy"
+        onError={() => setFailed(true)}
+        className="block max-h-[320px] w-full select-none object-contain"
+      />
+    </div>
+  );
+}
+
 // A company tab in the dashboard: the company's papers from the library merged
 // with what its org has posted on Hugging Face, newest first. HF-only papers
 // can be added to the library in one click.
 export default function CompanyFeed({ company }: { company: string }) {
-  const { papers, storageMode, setSelectedPaper, addImportedPapers } = usePapers();
+  const { papers, storageMode, setSelectedPaper, addImportedPapers, updatePaperMeta } = usePapers();
 
   const [libraryPapers, setLibraryPapers] = useState<Paper[]>([]);
   const [libraryTotal, setLibraryTotal] = useState(0);
@@ -186,23 +204,25 @@ export default function CompanyFeed({ company }: { company: string }) {
               if (row.kind === 'library') {
                 const paper = row.paper;
                 return (
-                  <button
-                    key={row.key}
-                    type="button"
-                    onClick={() => setSelectedPaper(paper)}
-                    className="block w-full px-5 py-4 text-left transition-colors hover:bg-[#faf9f6]"
-                  >
-                    <p className="line-clamp-2 text-[13px] font-medium text-slate-800">{paper.title}</p>
-                    <p className="mt-1 truncate text-[11px] text-slate-500">
-                      {paper.authors || paper.authorList.join(', ')}
-                    </p>
-                    <p className="mt-1 text-[10px] uppercase tracking-wide text-slate-400">
-                      {format(paper.digestDate, 'MMM d, yyyy')} · {paper.arxivId}
-                    </p>
-                    {paper.abstract && (
-                      <p className="mt-1.5 line-clamp-2 text-[11.5px] leading-relaxed text-slate-600">{paper.abstract}</p>
-                    )}
-                  </button>
+                  <div key={row.key} className="px-5 py-4 transition-colors hover:bg-[#faf9f6]">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedPaper(paper)}
+                      className="block w-full text-left"
+                    >
+                      <p className="line-clamp-2 text-[13px] font-medium text-slate-800">{paper.title}</p>
+                      <p className="mt-1 truncate text-[11px] text-slate-500">
+                        {paper.authors || paper.authorList.join(', ')}
+                      </p>
+                      <p className="mt-1 text-[10px] uppercase tracking-wide text-slate-400">
+                        {format(paper.digestDate, 'MMM d, yyyy')} · {paper.arxivId}
+                      </p>
+                      {paper.abstract && (
+                        <p className="mt-1.5 line-clamp-2 text-[11.5px] leading-relaxed text-slate-600">{paper.abstract}</p>
+                      )}
+                    </button>
+                    <PaperImagePreview paper={paper} storageMode={storageMode} updatePaperMeta={updatePaperMeta} />
+                  </div>
                 );
               }
 
@@ -242,6 +262,7 @@ export default function CompanyFeed({ company }: { company: string }) {
                       {hf.abstract && (
                         <p className="mt-1.5 line-clamp-2 text-[11.5px] leading-relaxed text-slate-600">{hf.abstract}</p>
                       )}
+                      {hf.thumbnail && <HfThumbnail src={hf.thumbnail} alt={`Figure from ${hf.title}`} />}
                     </div>
                     <div className="flex shrink-0 flex-col items-end gap-1.5">
                       {addedPaper ? (

@@ -2,9 +2,9 @@ import { extractImages, extractTextItems, getDocumentProxy, renderPageAsImage } 
 
 const MIN_IMAGE_AREA = 8_000;
 const MAX_IMAGE_AREA = 40_000_000;
-const PREVIEW_MAX_EDGE = 960;
+const PREVIEW_MAX_EDGE = 1280;
 const FIGURE_RENDER_SCALE = 2;
-const FIGURE_CACHE_VERSION = 3;
+const FIGURE_CACHE_VERSION = 4;
 
 export { FIGURE_CACHE_VERSION };
 
@@ -58,7 +58,42 @@ export async function encodeImageThumbnail(image) {
 }
 
 function isFigureCaption(item) {
-  return /^(?:fig(?:ure)?\.?\s*)\d+(?:\s*\([a-z]\))?\s*[.:)\-–—]/i.test(String(item.str ?? '').trim());
+  return /^(?:fig(?:ure)?\.?\s*)\d+(?:\s*\([a-z]\))?\s*[.:)\-–—|]/i.test(String(item.str ?? '').trim());
+}
+
+/**
+ * Some PDFs split "Figure" and "3." into separate text items, so per-item
+ * matching misses the caption. Join each visual line and match the full text,
+ * returning a synthetic item positioned at the line's start.
+ */
+export function lineJoinedCaptions(items) {
+  const sorted = items.filter(item => String(item.str ?? '').trim())
+    .slice().sort((a, b) => a.y - b.y || a.x - b.x);
+  const lines = [];
+  for (const item of sorted) {
+    const line = lines[lines.length - 1];
+    if (line && Math.abs(item.y - line.y) <= 1.5) {
+      line.parts.push(item);
+    } else {
+      lines.push({ y: item.y, parts: [item] });
+    }
+  }
+  const captions = [];
+  for (const line of lines) {
+    const parts = line.parts.slice().sort((a, b) => a.x - b.x);
+    const str = parts.map(part => part.str).join(' ').replace(/\s+/g, ' ').trim();
+    if (!isFigureCaption({ str })) continue;
+    const x = Math.min(...parts.map(part => part.x));
+    const right = Math.max(...parts.map(part => part.x + part.width));
+    captions.push({
+      str,
+      x,
+      y: Math.min(...parts.map(part => part.y)),
+      width: right - x,
+      height: Math.max(...parts.map(part => part.height)),
+    });
+  }
+  return captions;
 }
 
 function commonTextStart(items, fallback) {
@@ -195,12 +230,19 @@ export async function createPaperFigureThumbnails(pdfBuffer) {
     const { items: pages } = await extractTextItems(document);
     for (let pageNumber = 1; pageNumber <= document.numPages; pageNumber++) {
       const items = pages[pageNumber - 1] ?? [];
-      const captions = items.filter(isFigureCaption).sort((a, b) => b.y - a.y || a.x - b.x);
+      const captions = items.filter(isFigureCaption);
+      // Add captions that only exist once split text items are joined, without
+      // duplicating ones already matched item-by-item.
+      for (const line of lineJoinedCaptions(items)) {
+        if (captions.some(c => Math.abs(c.y - line.y) <= 2 && c.x >= line.x - 2 && c.x <= line.x + line.width)) continue;
+        captions.push(line);
+      }
+      captions.sort((a, b) => b.y - a.y || a.x - b.x);
       if (captions.length === 0) continue;
 
       const page = await document.getPage(pageNumber);
       const viewport = page.getViewport({ scale: 1 });
-      const renderScale = Math.min(FIGURE_RENDER_SCALE, 1600 / viewport.width, 2000 / viewport.height);
+      const renderScale = Math.min(FIGURE_RENDER_SCALE, 2000 / viewport.width, 2400 / viewport.height);
       const rendered = await renderPageAsImage(document, pageNumber, {
         canvasImport: () => import('@napi-rs/canvas'),
         scale: renderScale,

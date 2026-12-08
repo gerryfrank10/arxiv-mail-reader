@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useRef } from 'react';
+import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { usePapers } from '../contexts/PapersContext';
 import { useLibrary } from '../contexts/LibraryContext';
 import { useAuthors } from '../contexts/AuthorsContext';
@@ -192,6 +192,45 @@ function localCommentsFor(paperId: string): PaperComment[] {
   return readLocalCommentMap()[paperId] ?? [];
 }
 
+// Deterministic PRNG so a refresh seed reshuffles the feed identically across
+// paginated loads (no duplicates while infinite-scrolling).
+function seededRandom(seed: string): () => number {
+  let h = 2166136261;
+  for (let i = 0; i < seed.length; i++) {
+    h ^= seed.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return () => {
+    h += 0x6D2B79F5;
+    let t = h;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// Shuffle within equal-score tiers, keeping stronger signals first — the local
+// mirror of the server's seeded md5 tie-break.
+function tieredShuffle(list: Paper[], seed: string): Paper[] {
+  const rand = seededRandom(seed);
+  const tiers = new Map<number, Paper[]>();
+  for (const paper of list) {
+    const score = paper.relevance?.score ?? 0;
+    const tier = tiers.get(score);
+    if (tier) tier.push(paper); else tiers.set(score, [paper]);
+  }
+  const out: Paper[] = [];
+  for (const score of [...tiers.keys()].sort((a, b) => b - a)) {
+    const arr = tiers.get(score)!;
+    for (let i = arr.length - 1; i > 0; i--) {
+      const j = Math.floor(rand() * (i + 1));
+      [arr[i], arr[j]] = [arr[j], arr[i]];
+    }
+    out.push(...arr);
+  }
+  return out;
+}
+
 function FeedTab({ onOpenAuthors }: { onOpenAuthors?: () => void }) {
   const {
     papers, readIds, setSelectedPaper, markRead, markUnread, storageMode, updatePaperMeta,
@@ -199,8 +238,10 @@ function FeedTab({ onOpenAuthors }: { onOpenAuthors?: () => void }) {
   const { isLiked, likePaper, unlikePaper, isSaved, savePaper, unsavePaper, likedPapers, savedPapers, likedCount, savedCount } = useLibrary();
   const { favouriteAuthors } = useAuthors();
   const { trackers, scores, ready: trackersReady } = useTracking();
-  const [page, setPage] = useState(0);
+  // A fresh seed per visit/refresh gives a new mix; infinite scroll appends.
+  const [seed, setSeed] = useState(() => Math.random().toString(36).slice(2, 10));
   const [feed, setFeed] = useState<{ papers: Paper[]; total: number }>({ papers: [], total: 0 });
+  const [visibleCount, setVisibleCount] = useState(FEED_BATCH_SIZE);
   const [authorFilter, setAuthorFilter] = useState<{ key: string; name: string } | null>(null);
   const [serverTopAuthors, setServerTopAuthors] = useState<TopAuthor[]>([]);
   const [loading, setLoading] = useState(false);
@@ -211,6 +252,12 @@ function FeedTab({ onOpenAuthors }: { onOpenAuthors?: () => void }) {
   const [orgMap, setOrgMap] = useState<Record<string, string | null>>({});
   const [orgTick, setOrgTick] = useState(0);
   const orgPolls = useRef(0);
+  const loadingRef = useRef(false);
+  const sentinelRef = useRef<HTMLDivElement>(null);
+  const topRef = useRef<HTMLDivElement>(null);
+  const loadMoreRef = useRef<() => void>(() => {});
+  const processedIds = useRef(new Set<string>());
+  const pendingOrgIds = useRef<string[]>([]);
 
   const localMatches = useMemo(() => {
     const enabled = new Map(trackers.filter(t => t.enabled).map(t => [t.id, t]));
@@ -309,71 +356,115 @@ function FeedTab({ onOpenAuthors }: { onOpenAuthors?: () => void }) {
 
   const toggleAuthor = (author: TopAuthor) => {
     setAuthorFilter(current => current?.key === author.key ? null : { key: author.key, name: author.name });
-    setPage(0);
   };
 
-  useEffect(() => { setPage(0); }, [storageMode, trackersReady]);
-  useEffect(() => {
-    if (storageMode !== 'server') {
-      const list = authorFilter
-        ? papers
-            .filter(p => p.authorList.some(a => a.trim().toLowerCase() === authorFilter.key))
-            .sort((a, b) => b.digestDate.getTime() - a.digestDate.getTime())
-        : localMatches;
-      setFeed({ papers: list.slice(page * FEED_BATCH_SIZE, (page + 1) * FEED_BATCH_SIZE), total: list.length });
-      return;
-    }
-    let cancelled = false;
+  const localList = useMemo(() => (authorFilter
+    ? papers
+        .filter(p => p.authorList.some(a => a.trim().toLowerCase() === authorFilter.key))
+        .sort((a, b) => b.digestDate.getTime() - a.digestDate.getTime())
+    : localMatches), [authorFilter, papers, localMatches]);
+  const shuffledLocal = useMemo(() => tieredShuffle(localList, seed), [localList, seed]);
+
+  // Server mode: fetch one batch, appending for infinite scroll. The seed keeps
+  // ordering stable across offsets, so appends never duplicate papers.
+  const loadBatch = useCallback(async (offset: number, append: boolean) => {
+    if (loadingRef.current) return;
+    loadingRef.current = true;
     setLoading(true);
     setError('');
-    apiGetRelevantPapers({
-      limit: FEED_BATCH_SIZE,
-      offset: page * FEED_BATCH_SIZE,
-      author: authorFilter?.key ?? '',
-    })
-      .then(result => {
-        if (cancelled) return;
-        if (result.papers.length === 0 && page > 0) setPage(0);
-        else setFeed(result);
-      })
-      .catch(e => { if (!cancelled) setError(e instanceof Error ? e.message : 'Could not load your feed.'); })
-      .finally(() => { if (!cancelled) setLoading(false); });
-    return () => { cancelled = true; };
-  }, [storageMode, localMatches, papers, page, trackersReady, authorFilter]);
+    try {
+      const result = await apiGetRelevantPapers({
+        limit: FEED_BATCH_SIZE,
+        offset,
+        author: authorFilter?.key ?? '',
+        seed,
+      });
+      setFeed(prev => {
+        const base = append ? prev.papers : [];
+        const seen = new Set(base.map(p => p.id));
+        const fresh = result.papers.filter(p => !seen.has(p.id));
+        return { papers: [...base, ...fresh], total: result.total };
+      });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not load your feed.');
+    } finally {
+      loadingRef.current = false;
+      setLoading(false);
+    }
+  }, [authorFilter, seed]);
 
-  const displayedPapers = feed.papers.slice(0, FEED_BATCH_SIZE);
-  const pageKey = displayedPapers.map(p => p.id).join(',');
-  const total = feed.total;
+  useEffect(() => {
+    if (storageMode !== 'server') return;
+    setFeed({ papers: [], total: 0 });
+    void loadBatch(0, false);
+  }, [storageMode, loadBatch, trackersReady]);
+
+  useEffect(() => {
+    if (storageMode === 'server') return;
+    setVisibleCount(FEED_BATCH_SIZE);
+  }, [storageMode, seed, authorFilter, trackersReady]);
+
+  const displayedPapers = storageMode === 'server' ? feed.papers : shuffledLocal.slice(0, visibleCount);
+  const total = storageMode === 'server' ? feed.total : shuffledLocal.length;
+  const hasMore = displayedPapers.length < total;
   const enabledTrackers = trackers.filter(t => t.enabled);
 
+  const loadMore = () => {
+    if (loadingRef.current || !hasMore) return;
+    if (storageMode === 'server') {
+      void loadBatch(feed.papers.length, true);
+    } else {
+      setVisibleCount(count => count + FEED_BATCH_SIZE);
+    }
+  };
+  loadMoreRef.current = loadMore;
+
+  // Infinite scroll: load the next batch when the sentinel approaches the
+  // viewport, Twitter-style.
+  useEffect(() => {
+    const el = sentinelRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(entry => entry.isIntersecting)) loadMoreRef.current();
+    }, { rootMargin: '600px 0px' });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  // If the sentinel is still on screen after a batch (tall viewport), keep going.
+  useEffect(() => {
+    if (loading || !hasMore || !sentinelRef.current) return;
+    const rect = sentinelRef.current.getBoundingClientRect();
+    if (rect.top < window.innerHeight + 600) loadMoreRef.current();
+  }, [displayedPapers.length, loading, hasMore]);
+
+  // Refresh = a brand-new mix, back to the top.
   const refresh = () => {
-    if (total === 0) return;
-    setPage(current => (current + 1) % Math.max(1, Math.ceil(total / FEED_BATCH_SIZE)));
+    setSeed(Math.random().toString(36).slice(2, 10));
+    topRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
-  useEffect(() => { orgPolls.current = 0; setOrgTick(0); }, [pageKey]);
+  // Organizations and comment counts are fetched incrementally for newly
+  // displayed papers only, so infinite scroll never re-requests old batches.
+  const displayedKey = displayedPapers.map(p => p.id).join(',');
+  useEffect(() => { orgPolls.current = 0; }, [seed]);
   useEffect(() => {
-    if (storageMode !== 'server' || !pageKey) return;
+    if (!displayedKey) return;
+    const ids = displayedKey.split(',').filter(id => !processedIds.current.has(id)).slice(0, 100);
+    if (ids.length === 0) return;
+    ids.forEach(id => processedIds.current.add(id));
     let cancelled = false;
-    let timer: number | undefined;
-    apiGetOrganizations(pageKey.split(','))
-      .then(({ organizations, pending }) => {
-        if (cancelled) return;
-        setOrgMap(prev => ({ ...prev, ...organizations }));
-        if (pending.length > 0 && orgPolls.current < 12) {
-          orgPolls.current += 1;
-          timer = window.setTimeout(() => setOrgTick(t => t + 1), 15_000);
-        }
-      })
-      .catch(e => console.warn('[feed] organization lookup failed', e));
-    return () => { cancelled = true; if (timer) window.clearTimeout(timer); };
-  }, [pageKey, storageMode, orgTick]);
-
-  useEffect(() => {
-    if (!pageKey) return;
-    let cancelled = false;
-    const ids = pageKey.split(',');
     if (storageMode === 'server') {
+      apiGetOrganizations(ids)
+        .then(({ organizations, pending }) => {
+          if (cancelled) return;
+          setOrgMap(prev => ({ ...prev, ...organizations }));
+          if (pending.length > 0) {
+            pendingOrgIds.current = [...new Set([...pendingOrgIds.current, ...pending])];
+            setOrgTick(t => t + 1);
+          }
+        })
+        .catch(e => console.warn('[feed] organization lookup failed', e));
       apiGetCommentCounts(ids)
         .then(counts => { if (!cancelled) setCommentCounts(prev => ({ ...prev, ...counts })); })
         .catch(e => console.warn('[feed] comment counts failed', e));
@@ -384,7 +475,25 @@ function FeedTab({ onOpenAuthors }: { onOpenAuthors?: () => void }) {
       setCommentCounts(prev => ({ ...prev, ...counts }));
     }
     return () => { cancelled = true; };
-  }, [pageKey, storageMode]);
+  }, [displayedKey, storageMode]);
+
+  // Poll queued organization lookups (PDF first-page reads) until they resolve.
+  useEffect(() => {
+    if (storageMode !== 'server' || pendingOrgIds.current.length === 0 || orgPolls.current >= 12) return;
+    const timer = window.setTimeout(async () => {
+      orgPolls.current += 1;
+      try {
+        const { organizations, pending } = await apiGetOrganizations(pendingOrgIds.current.slice(0, 100));
+        setOrgMap(prev => ({ ...prev, ...organizations }));
+        const stillPending = new Set(pending);
+        pendingOrgIds.current = pendingOrgIds.current.filter(id => stillPending.has(id));
+      } catch (e) {
+        console.warn('[feed] organization poll failed', e);
+      }
+      setOrgTick(t => t + 1);
+    }, 15_000);
+    return () => window.clearTimeout(timer);
+  }, [orgTick, storageMode]);
 
   const toggleSetItem = (setter: React.Dispatch<React.SetStateAction<Set<string>>>, id: string) => {
     setter(prev => { const next = new Set(prev); if (next.has(id)) next.delete(id); else next.add(id); return next; });
@@ -392,6 +501,7 @@ function FeedTab({ onOpenAuthors }: { onOpenAuthors?: () => void }) {
 
   return (
     <div>
+      <div ref={topRef} />
       <section className="mt-6 rounded-xl border border-[#e7e5df] bg-white px-4 py-3">
         <div className="flex items-center justify-between gap-3">
           <div>
@@ -403,7 +513,7 @@ function FeedTab({ onOpenAuthors }: { onOpenAuthors?: () => void }) {
           {authorFilter && (
             <button
               type="button"
-              onClick={() => { setAuthorFilter(null); setPage(0); }}
+              onClick={() => setAuthorFilter(null)}
               className="text-[11px] font-medium text-sky-700 hover:underline"
             >
               Clear filter
@@ -461,7 +571,7 @@ function FeedTab({ onOpenAuthors }: { onOpenAuthors?: () => void }) {
         </p>
         <button
           type="button" onClick={refresh} disabled={loading || total <= FEED_BATCH_SIZE}
-          aria-label="Show the next 10 relevant papers" title="Show the next 10 relevant papers"
+          aria-label="Shuffle a fresh mix of papers" title="Shuffle a fresh mix of papers"
           className="inline-flex items-center gap-1.5 rounded-md border border-[#e7e5df] bg-white px-2.5 py-1.5 text-[11px] font-medium text-slate-600 hover:text-slate-900 disabled:cursor-default disabled:opacity-50"
         >
           <RefreshCw size={12} className={loading ? 'animate-spin' : ''} /> Refresh
@@ -486,7 +596,7 @@ function FeedTab({ onOpenAuthors }: { onOpenAuthors?: () => void }) {
           </p>
         </div>
       ) : (
-        <div className={`space-y-5 ${loading ? 'opacity-60' : ''}`}>
+        <div className={`space-y-5 ${loading && displayedPapers.length === 0 ? 'opacity-60' : ''}`}>
           {displayedPapers.map(paper => {
             const pub = publisherOf(paper);
             const read = readIds.has(paper.id);
@@ -560,6 +670,16 @@ function FeedTab({ onOpenAuthors }: { onOpenAuthors?: () => void }) {
           })}
         </div>
       )}
+      {/* Infinite-scroll sentinel: the next batch loads as this approaches view. */}
+      <div ref={sentinelRef} className="py-6 text-center">
+        {loading && displayedPapers.length > 0 ? (
+          <span className="inline-flex items-center gap-2 text-[11px] text-slate-400">
+            <Loader2 size={13} className="animate-spin" /> Loading more papers…
+          </span>
+        ) : !hasMore && displayedPapers.length > 0 ? (
+          <span className="text-[11px] text-slate-400">You&apos;re all caught up ✨</span>
+        ) : null}
+      </div>
       </section>
     </div>
   );

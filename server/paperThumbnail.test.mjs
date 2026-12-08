@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createPaperFigureThumbnails, encodeImageThumbnail, selectFirstPageImage, selectPaperFigureImages } from './paperThumbnail.mjs';
+import { createPaperFigureThumbnails, encodeImageThumbnail, selectFirstPageImage, selectPaperFigureImages, lineJoinedCaptions } from './paperThumbnail.mjs';
 
 function createPdfWithImages(images) {
   const objects = [null];
@@ -125,5 +125,18 @@ describe('paper figure previews', () => {
   it('does not treat a body reference like “Figure 1 shows …” as a figure caption', async () => {
     const figures = await createPaperFigureThumbnails(createPdfWithVectorFigure('Figure 1 shows an example.'));
     expect(figures).toHaveLength(0);
+  });
+
+  it('detects captions split across separate text items', () => {
+    const items = [
+      { str: 'Figure', x: 72, y: 500, width: 34, height: 9 },
+      { str: '3.', x: 108, y: 500, width: 12, height: 9 },
+      { str: 'Overview of the pipeline.', x: 124, y: 500, width: 120, height: 9 },
+      { str: 'Figure 1 shows an example.', x: 72, y: 300, width: 140, height: 9 },
+    ];
+    const captions = lineJoinedCaptions(items);
+    expect(captions).toHaveLength(1);
+    expect(captions[0].str).toBe('Figure 3. Overview of the pipeline.');
+    expect(captions[0].x).toBe(72);
   });
 });

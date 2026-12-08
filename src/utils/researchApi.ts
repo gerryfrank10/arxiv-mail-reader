@@ -387,10 +387,11 @@ export async function apiListPapers(
 }
 
 export async function apiGetRelevantPapers(
-  { limit = 10, offset = 0, author = '' }: { limit?: number; offset?: number; author?: string } = {},
+  { limit = 10, offset = 0, author = '', seed = '' }: { limit?: number; offset?: number; author?: string; seed?: string } = {},
 ): Promise<{ papers: Paper[]; total: number; hasMore: boolean }> {
   const qs = new URLSearchParams({ limit: String(limit), offset: String(offset) });
   if (author) qs.set('author', author);
+  if (seed) qs.set('seed', seed);
   const result = await call<{
     papers: Array<Paper & { digestDate: string }>;
     total: number;
@@ -740,6 +741,7 @@ export interface HfPaper {
   upvotes: number;
   url: string;
   organization: string;
+  thumbnail: string | null;
 }
 
 export async function apiGetHfCompanyPapers(name: string): Promise<HfPaper[]> {

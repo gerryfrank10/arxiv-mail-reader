@@ -100,6 +100,10 @@ export async function fetchHfCompanyPapers(name) {
       upvotes: Number(p?.upvotes ?? 0),
       url: `https://huggingface.co/papers/${arxivId}`,
       organization: org?.fullname ?? company,
+      // HF's own preview image for the paper (usually its first figure).
+      thumbnail: typeof item?.thumbnail === 'string' && item.thumbnail.startsWith('https://')
+        ? item.thumbnail
+        : null,
     });
   }
   papers.sort((a, b) => String(b.publishedAt ?? '').localeCompare(String(a.publishedAt ?? '')));

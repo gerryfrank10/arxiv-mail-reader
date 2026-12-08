@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createArxivHtmlFigures, extractArxivFigureSources } from './arxivFigures.mjs';
+import { createArxivHtmlFigures, extractArxivFigureSources, extractArxivFigureBlocks, upscaleSvg } from './arxivFigures.mjs';
 
 const SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="60" viewBox="0 0 120 60"><rect width="120" height="60" fill="#369"/></svg>';
 
@@ -49,5 +49,34 @@ describe('arXiv HTML figure extraction', () => {
     expect(figures).toHaveLength(2);
     expect(figures[0]).toBeNull();
     expect(figures[1].buffer.length).toBeGreaterThan(100);
+  });
+
+  it('keeps subfigure (a)/(b) labels from nested panel captions', () => {
+    const html = `
+      <figure class="ltx_figure">
+        <figure class="ltx_figure ltx_figure_panel">
+          <object data="paper/a.svg"></object>
+          <figcaption><span class="ltx_tag ltx_tag_figure">(a)</span> First panel</figcaption>
+        </figure>
+        <figure class="ltx_figure ltx_figure_panel">
+          <object data="paper/b.svg"></object>
+          <figcaption><span class="ltx_tag ltx_tag_figure">(b)</span> Second panel</figcaption>
+        </figure>
+        <figcaption>Figure 1: Both panels.</figcaption>
+      </figure>`;
+    const blocks = extractArxivFigureBlocks(html, 'https://arxiv.org/html/1234.56789v1');
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0].urls).toEqual([
+      'https://arxiv.org/html/paper/a.svg',
+      'https://arxiv.org/html/paper/b.svg',
+    ]);
+    expect(blocks[0].labels).toEqual(['(a)', '(b)']);
+  });
+
+  it('upscales SVG dimensions for crisp rasterization', () => {
+    const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="120pt" height="60pt" viewBox="0 0 120 60"><rect/></svg>');
+    const next = upscaleSvg(svg).toString('utf8');
+    expect(next).toContain('width="320px"');
+    expect(next).toContain('height="160px"');
   });
 });

@@ -9,6 +9,7 @@
 import pg from 'pg';
 import { hashPassword, verifyPassword, newSessionToken, hashSessionToken } from './auth.mjs';
 import { detectOrganization } from './organizations.mjs';
+import { FIGURE_CACHE_VERSION } from './paperThumbnail.mjs';
 import { decryptImapConfig, encryptImapConfig } from './imapCredentials.mjs';
 
 const { Pool } = pg;
@@ -21,8 +22,8 @@ const PAPER_COLS = `id, arxiv_id, title, authors, author_list, categories,
                (full_text IS NOT NULL) AS has_full_text,
                COALESCE(full_text_chars, 0) AS full_text_chars,
               organization,
-               (thumbnail_figures IS NOT NULL AND thumbnail_version=3) AS thumbnail_checked,
-               (thumbnail_version=3 AND COALESCE(jsonb_array_length(thumbnail_figures), 0) > 0) AS thumbnail_has_image`;
+               (thumbnail_figures IS NOT NULL AND thumbnail_version=${FIGURE_CACHE_VERSION}) AS thumbnail_checked,
+               (thumbnail_version=${FIGURE_CACHE_VERSION} AND COALESCE(jsonb_array_length(thumbnail_figures), 0) > 0) AS thumbnail_has_image`;
 
 // Author-directory pages are expensive to aggregate (one row per author per
 // paper), so keep short-lived per-user results around while someone browses.
@@ -410,8 +411,8 @@ export const db = {
                (full_text IS NOT NULL) AS has_full_text,
                COALESCE(full_text_chars, 0) AS full_text_chars,
                organization,
-                (thumbnail_figures IS NOT NULL AND thumbnail_version=3) AS thumbnail_checked,
-                (thumbnail_version=3 AND COALESCE(jsonb_array_length(thumbnail_figures), 0) > 0) AS thumbnail_has_image`;
+                (thumbnail_figures IS NOT NULL AND thumbnail_version=${FIGURE_CACHE_VERSION}) AS thumbnail_checked,
+                (thumbnail_version=${FIGURE_CACHE_VERSION} AND COALESCE(jsonb_array_length(thumbnail_figures), 0) > 0) AS thumbnail_has_image`;
     const lim = Math.trunc(Number(limit) || 0);
     const off = Math.max(0, Math.trunc(Number(offset) || 0));
 
@@ -510,7 +511,7 @@ export const db = {
   // Ranked feed combines three signals: tracker scores, author affinity
   // (papers by authors of liked/saved papers), and a content-based "interest"
   // push of unread inbox papers matching the favourites' distinctive keywords.
-  async getRelevantPapers(userId, { limit = 10, offset = 0, author = '' } = {}) {
+  async getRelevantPapers(userId, { limit = 10, offset = 0, author = '', seed = '' } = {}) {
     const cols = PAPER_COLS;
     const keywords = await this.getInterestKeywords(userId);
     const cte = `WITH enabled_trackers AS (
@@ -643,6 +644,7 @@ export const db = {
     const lim = Math.min(100, Math.max(1, Math.trunc(Number(limit) || 10)));
     const off = Math.max(0, Math.trunc(Number(offset) || 0));
     const authorKey = String(author ?? '').trim().toLowerCase();
+    const seedKey = String(seed ?? '').trim().slice(0, 32);
     const [{ rows }, { rows: countRows }] = await Promise.all([
       pool.query(
         `${cte}
@@ -651,9 +653,9 @@ export const db = {
          FROM best b
          JOIN papers p ON p.user_id=$1 AND p.id=b.paper_id
          WHERE $2 = '' OR lower_author_list(p.author_list) && ARRAY[$2]::text[]
-         ORDER BY b.base_score DESC, p.digest_date DESC, p.id DESC
+         ${seedKey ? 'ORDER BY b.base_score DESC, md5(p.id || $7), p.id DESC' : 'ORDER BY b.base_score DESC, p.digest_date DESC, p.id DESC'}
          LIMIT $5 OFFSET $6`,
-        [userId, authorKey, keywords.map(k => k.word), keywords.map(k => k.weight), lim, off],
+        [userId, authorKey, keywords.map(k => k.word), keywords.map(k => k.weight), lim, off, ...(seedKey ? [seedKey] : [])],
       ),
       pool.query(
         `${cte}
@@ -1256,8 +1258,8 @@ export const db = {
               (full_text IS NOT NULL) AS has_full_text,
               COALESCE(full_text_chars, 0) AS full_text_chars,
               organization,
-              (thumbnail_figures IS NOT NULL AND thumbnail_version=3) AS thumbnail_checked,
-              (thumbnail_version=3 AND COALESCE(jsonb_array_length(thumbnail_figures), 0) > 0) AS thumbnail_has_image
+              (thumbnail_figures IS NOT NULL AND thumbnail_version=${FIGURE_CACHE_VERSION}) AS thumbnail_checked,
+              (thumbnail_version=${FIGURE_CACHE_VERSION} AND COALESCE(jsonb_array_length(thumbnail_figures), 0) > 0) AS thumbnail_has_image
        FROM papers WHERE user_id=$1 AND id=$2`,
       [userId, id],
     );
@@ -1286,8 +1288,8 @@ export const db = {
                 (full_text IS NOT NULL) AS has_full_text,
                 COALESCE(full_text_chars, 0) AS full_text_chars,
                 organization,
-                (thumbnail_figures IS NOT NULL AND thumbnail_version=3) AS thumbnail_checked,
-                (thumbnail_version=3 AND COALESCE(jsonb_array_length(thumbnail_figures), 0) > 0) AS thumbnail_has_image
+                (thumbnail_figures IS NOT NULL AND thumbnail_version=${FIGURE_CACHE_VERSION}) AS thumbnail_checked,
+                (thumbnail_version=${FIGURE_CACHE_VERSION} AND COALESCE(jsonb_array_length(thumbnail_figures), 0) > 0) AS thumbnail_has_image
          FROM papers WHERE ${where}
          ORDER BY digest_date DESC, id DESC
          LIMIT $3 OFFSET $4`,

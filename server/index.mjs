@@ -1162,7 +1162,8 @@ app.get('/api/db/papers/relevant', (req, res) => withUser(req, res, async (uid) 
   const limit = Math.min(100, Math.max(1, Math.trunc(Number(req.query.limit) || 10)));
   const offset = Math.max(0, Math.trunc(Number(req.query.offset) || 0));
   const author = String(req.query.author ?? '').trim();
-  const { papers, total } = await db.getRelevantPapers(uid, { limit, offset, author });
+  const seed = String(req.query.seed ?? '').trim().slice(0, 32);
+  const { papers, total } = await db.getRelevantPapers(uid, { limit, offset, author, seed });
   res.json({ papers, total, hasMore: offset + papers.length < total });
 }));
 app.get('/api/db/papers/following', (req, res) => withUser(req, res, async (uid) => {
