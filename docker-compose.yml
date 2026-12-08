@@ -60,6 +60,8 @@ services:
       LOCALHOST_PROXY_HOST: host.docker.internal
     ports:
       - "3001:3001"
+      # Custom local domain: http://roci-paper.app (see /etc/hosts entry).
+      - "80:3001"
     volumes:
       # Persist uploaded book files on the host (survives `db:reset`).
       - ./uploads:/app/uploads
