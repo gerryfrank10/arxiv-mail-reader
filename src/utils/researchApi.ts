@@ -596,12 +596,12 @@ export interface PaperFigure {
   height: number;
 }
 
-export async function apiGetPaperFigures(paperId: string): Promise<PaperFigure[]> {
-  const { figures } = await call<{ figures: PaperFigure[] }>(
+export async function apiGetPaperFigures(paperId: string): Promise<{ figures: PaperFigure[]; pending: boolean }> {
+  const { figures, pending } = await call<{ figures: PaperFigure[]; pending?: boolean }>(
     `/api/db/papers/${encodeURIComponent(paperId)}/figures`,
     { method: 'POST' },
   );
-  return figures ?? [];
+  return { figures: figures ?? [], pending: !!pending };
 }
 
 export async function apiGetPaperFigure(paperId: string, index: number): Promise<Blob> {

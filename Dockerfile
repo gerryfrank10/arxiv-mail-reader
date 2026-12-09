@@ -28,6 +28,11 @@ FROM node:22-alpine AS runtime
 WORKDIR /app
 ENV NODE_ENV=production
 
+# Fonts for rasterizing figures. @napi-rs/canvas draws SVG <text> using system
+# fonts, and a bare Alpine image has none, so figure labels would silently
+# render as nothing. DejaVu is a libre font with broad Unicode coverage.
+RUN apk add --no-cache fontconfig font-dejavu
+
 # Only production dependencies are needed to run the server.
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force

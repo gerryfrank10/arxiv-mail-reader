@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Image as ImageIcon, Loader2 } from 'lucide-react';
-import { apiGetPaperFigure, apiGetPaperFigures } from '../utils/researchApi';
+import { apiGetPaperFigure, apiGetPaperFigures, type PaperFigure } from '../utils/researchApi';
 import type { Paper } from '../types';
 
 // Lazy figure carousel for feed rows. Figures are extracted once per paper on
@@ -17,7 +17,7 @@ export default function PaperImagePreview({ paper, storageMode, updatePaperMeta 
   const [state, setState] = useState<'idle' | 'loading' | 'image' | 'none' | 'error'>(
     paper.thumbnailChecked && !paper.thumbnailAvailable ? 'none' : 'idle',
   );
-  const [figures, setFigures] = useState<Array<{ index: number; pageNumber?: number | null; width: number; height: number }>>([]);
+  const [figures, setFigures] = useState<PaperFigure[]>([]);
   const [activeIndex, setActiveIndex] = useState(0);
   const [imageUrl, setImageUrl] = useState<string | null>(null);
 
@@ -32,11 +32,37 @@ export default function PaperImagePreview({ paper, storageMode, updatePaperMeta 
       requested.current = true;
       setState('loading');
       try {
-        const result = await apiGetPaperFigures(paper.id);
+        // The server answers as soon as the first figure is ready and keeps
+        // extracting in the background; poll until the paper is complete.
+        const merge = (base: PaperFigure[], list: PaperFigure[]) => {
+          const byIndex = new Map(base.map(figure => [figure.index, figure]));
+          for (const figure of list) byIndex.set(figure.index, figure);
+          return [...byIndex.values()].sort((a, b) => a.index - b.index);
+        };
+        let merged: PaperFigure[] = [];
+        let result = await apiGetPaperFigures(paper.id);
         if (cancelled) return;
-        setFigures(result);
-        setState(result.length > 0 ? 'image' : 'none');
-        updatePaperMeta(paper.id, { thumbnailChecked: true, thumbnailAvailable: result.length > 0 });
+        merged = merge(merged, result.figures);
+        setFigures(merged);
+        setState(merged.length > 0 ? 'image' : 'none');
+        let attempts = 0;
+        while (result.pending && !cancelled && attempts < 120) {
+          await new Promise(resolve => setTimeout(resolve, 1500));
+          if (cancelled) return;
+          attempts += 1;
+          result = await apiGetPaperFigures(paper.id);
+          if (cancelled) return;
+          merged = merge(merged, result.figures);
+          if (merged.length > 0) {
+            setFigures(merged);
+            setState('image');
+          }
+        }
+        if (cancelled) return;
+        updatePaperMeta(paper.id, {
+          thumbnailChecked: !result.pending,
+          thumbnailAvailable: merged.length > 0,
+        });
       } catch (e) {
         if (!cancelled) { setState('error'); console.warn(`[feed] figure extraction failed for ${paper.arxivId}:`, e); }
       }

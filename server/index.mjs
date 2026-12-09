@@ -1647,7 +1647,6 @@ const extractionCooldown = new Map();
 // bulk warm-up and several open papers, parallel calls intermittently hang
 // forever and leave papers stuck as "text pending". Serialise the work.
 let extractionQueue = Promise.resolve();
-const thumbnailInFlight = new Map();
 function enqueueExtraction(fn) {
   const run = extractionQueue.then(fn);
   extractionQueue = run.then(() => {}, () => {});
@@ -1766,12 +1765,36 @@ async function generatePaperFigures(userId, paper, req) {
     htmlArxivId = version ? `${paper.arxivId}${version}` : null;
   }
 
+  // Stream finished figures to the in-memory job so the feed can show them
+  // while later figures (or the PDF fallback) are still being processed.
+  const job = thumbnailJobs.get(`${userId}:${paper.id}`);
+  const written = new Map(); // extraction position -> { stored, buffer }
+  const saveFigure = (figure, position) => {
+    const path = paperFigurePath(userId, paper.id, position);
+    writeFileSync(path, figure.buffer);
+    const stored = {
+      index: position,
+      pageNumber: figure.pageNumber ?? null,
+      width: figure.width,
+      height: figure.height,
+      file: basename(path),
+    };
+    written.set(position, { stored, buffer: figure.buffer });
+    if (job) job.figures = [...written.values()].map(entry => entry.stored).sort((a, b) => a.index - b.index);
+  };
+
   let extracted = null;
   if (htmlArxivId) {
     try {
       // LaTeXML/arXiv HTML retains the original composed SVG/PNG assets, so
       // complete multi-panel figures don't depend on fragile PDF crop bounds.
-      extracted = await enqueuePdfFetch(() => createArxivHtmlFigures(htmlArxivId, { headers: ARXIV_HEADERS }));
+      // Only the HTML page goes through the politeness queue; the figure
+      // assets it references are fetched from arXiv's CDN without the delay.
+      extracted = await enqueuePdfFetch(() => createArxivHtmlFigures(htmlArxivId, {
+        headers: ARXIV_HEADERS,
+        assetFetchImpl: fetch,
+        onFigure: saveFigure,
+      }));
     } catch (error) {
       console.warn(`[figures] arXiv HTML unavailable for ${htmlArxivId}: ${error.message}; using PDF`);
     }
@@ -1798,42 +1821,75 @@ async function generatePaperFigures(userId, paper, req) {
     extracted = extracted
       ? extracted.map((figure, index) => figure ?? pdfFigures[index] ?? null).filter(Boolean)
       : pdfFigures;
+    for (let position = 0; position < extracted.length; position++) {
+      if (!written.has(position)) saveFigure(extracted[position], position);
+    }
   }
 
+  // Dense, gap-free indices. Extraction positions are almost always already
+  // dense; if a missing group left a gap, rewrite from the held buffers and
+  // remove the stale position-named file.
+  const ordered = [...written.entries()].sort((a, b) => a[0] - b[0]);
   const figures = [];
-  for (let index = 0; index < extracted.length; index++) {
-    const figure = extracted[index];
-    const path = paperFigurePath(userId, paper.id, index);
-    writeFileSync(path, figure.buffer);
-    figures.push({
-      index,
-      pageNumber: figure.pageNumber ?? null,
-      width: figure.width,
-      height: figure.height,
-      file: basename(path),
-    });
+  for (let denseIndex = 0; denseIndex < ordered.length; denseIndex++) {
+    const [position, { stored, buffer }] = ordered[denseIndex];
+    if (position === denseIndex) { figures.push(stored); continue; }
+    const stale = join(UPLOAD_ROOT, 'paper-thumbnails', String(userId), stored.file);
+    const path = paperFigurePath(userId, paper.id, denseIndex);
+    writeFileSync(path, buffer);
+    if (existsSync(stale)) unlinkSync(stale);
+    figures.push({ ...stored, index: denseIndex, file: basename(path) });
   }
 
   await db.setPaperThumbnail(userId, paper.id, figures, FIGURE_CACHE_VERSION);
   return figures;
 }
 
-async function getOrGeneratePaperFigures(uid, paper, req) {
+// One extraction job per user+paper. The job exposes figures as they finish so
+// the feed can display them before the whole paper is done.
+const thumbnailJobs = new Map();
+
+function startFigureJob(uid, paper, req) {
   const key = `${uid}:${paper.id}`;
-  let pending = thumbnailInFlight.get(key);
-  if (!pending) {
-    pending = generatePaperFigures(uid, paper, req);
-    thumbnailInFlight.set(key, pending);
-    pending.finally(() => thumbnailInFlight.delete(key)).catch(() => {});
-  }
-  return pending;
+  const existing = thumbnailJobs.get(key);
+  if (existing) return existing;
+  const job = { figures: [], done: false, error: null, promise: null };
+  job.promise = generatePaperFigures(uid, paper, req)
+    .then(figures => { job.figures = figures; job.done = true; })
+    .catch(error => { job.error = error; job.done = true; console.warn(`[figures] ${paper.id}: ${error.message}`); })
+    .finally(() => setTimeout(() => thumbnailJobs.delete(key), 30_000).unref?.());
+  thumbnailJobs.set(key, job);
+  return job;
+}
+
+const shapeFigure = ({ index, pageNumber, width, height }) => ({ index, pageNumber, width, height });
+
+// Wait for the first figure (or completion) so the client gets something to
+// show quickly, then let it poll for the rest while extraction continues.
+async function waitForFirstFigure(job, timeoutMs) {
+  if (job.figures.length > 0 || job.done) return;
+  await new Promise(resolve => {
+    const timer = setTimeout(resolve, timeoutMs);
+    const poll = setInterval(() => {
+      if (job.figures.length > 0 || job.done) { clearTimeout(timer); clearInterval(poll); resolve(); }
+    }, 250);
+  });
 }
 
 app.post('/api/db/papers/:id/figures', (req, res) => withUser(req, res, async (uid) => {
   const paper = await db.getPaper(uid, req.params.id);
   if (!paper) return res.status(404).json({ error: 'paper not found' });
-  const figures = await getOrGeneratePaperFigures(uid, paper, req);
-  res.json({ figures: figures.map(({ index, pageNumber, width, height }) => ({ index, pageNumber, width, height })) });
+  const meta = await db.getPaperThumbnail(uid, paper.id);
+  if (meta?.checked && meta.version === FIGURE_CACHE_VERSION) {
+    const cached = (meta.figures ?? []).filter(figure => resolvePaperFigurePath(uid, figure));
+    if (cached.length === (meta.figures ?? []).length) {
+      return res.json({ figures: cached.map(shapeFigure), pending: false });
+    }
+  }
+  const job = startFigureJob(uid, paper, req);
+  await waitForFirstFigure(job, 20_000);
+  if (job.error) return res.status(500).json({ error: 'Could not extract figures for this paper.' });
+  res.json({ figures: job.figures.map(shapeFigure), pending: !job.done });
 }));
 
 app.get('/api/db/papers/:id/figures/:index', (req, res) => withUser(req, res, async (uid) => {
@@ -1841,7 +1897,12 @@ app.get('/api/db/papers/:id/figures/:index', (req, res) => withUser(req, res, as
   if (!Number.isInteger(index) || index < 0) return res.status(400).json({ error: 'Invalid figure index.' });
   const meta = await db.getPaperThumbnail(uid, req.params.id);
   const figure = meta?.figures?.find(item => item.index === index);
-  const path = resolvePaperFigurePath(uid, figure);
+  // While a job is still running, the file exists on disk before the row is
+  // updated, so fall back to the deterministic path.
+  const path = resolvePaperFigurePath(uid, figure)
+    ?? (thumbnailJobs.has(`${uid}:${req.params.id}`) && existsSync(paperFigurePath(uid, req.params.id, index))
+      ? paperFigurePath(uid, req.params.id, index)
+      : null);
   if (!path) return res.status(404).json({ error: 'Paper figure not found.' });
   res.status(200)
     .type('image/jpeg')
@@ -1853,8 +1914,11 @@ app.get('/api/db/papers/:id/figures/:index', (req, res) => withUser(req, res, as
 app.post('/api/db/papers/:id/thumbnail', (req, res) => withUser(req, res, async (uid) => {
   const paper = await db.getPaper(uid, req.params.id);
   if (!paper) return res.status(404).json({ error: 'paper not found' });
-  const figures = await getOrGeneratePaperFigures(uid, paper, req);
-  const path = resolvePaperFigurePath(uid, figures[0]);
+  // Legacy single-image endpoint: wait for the whole job, then serve figure 0.
+  const job = startFigureJob(uid, paper, req);
+  await job.promise;
+  if (job.error) return res.status(500).json({ error: 'Could not extract figures for this paper.' });
+  const path = resolvePaperFigurePath(uid, job.figures[0]);
   if (!path) return res.json({ hasImage: false });
   res.status(200)
     .type('image/jpeg')
